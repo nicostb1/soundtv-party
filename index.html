@@ -1,0 +1,150 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex">
+<title>SoundTV Party</title>
+<style>
+  * { box-sizing: border-box; margin: 0; }
+  body { max-width: 560px; margin: 0 auto; padding: 20px 16px 60px; background: #141414; color: #fff; font: 17px/1.45 system-ui, sans-serif; }
+  h1 { color: #ff7733; font-size: 26px; }
+  h2 { margin: 28px 0 10px; font-size: 18px; }
+  #now { margin-top: 6px; color: #ccc; overflow-wrap: anywhere; }
+  label { display: block; margin: 14px 0 6px; color: #ccc; font-size: 15px; }
+  input { width: 100%; min-height: 48px; padding: 0 14px; font: inherit; color: #fff; background: #2a2a2a; border: 1px solid #555; border-radius: 10px; }
+  button { min-height: 48px; padding: 0 18px; font: inherit; font-weight: 600; border: 0; border-radius: 10px; cursor: pointer; }
+  #add { width: 100%; margin-top: 14px; background: #ff7733; color: #141414; }
+  :focus-visible { outline: 3px solid #fff; outline-offset: 2px; }
+  #info { min-height: 26px; margin-top: 10px; color: #ffcc66; }
+  ol { list-style: none; padding: 0; }
+  li { display: flex; gap: 12px; align-items: center; padding: 10px 0; border-top: 1px solid #333; }
+  li div { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+  li small { display: block; color: #aaa; }
+  .vote { min-width: 76px; background: #333; color: #fff; }
+  .vote[aria-pressed="true"] { background: #ff7733; color: #141414; }
+</style>
+</head>
+<body>
+<h1>SoundTV Party</h1>
+<p id="now">Verbinde …</p>
+
+<h2>Song hinzufügen</h2>
+<form id="form">
+  <label for="name">Dein Name</label>
+  <input id="name" maxlength="20" autocomplete="nickname">
+  <label for="url">SoundCloud-Link (in SoundCloud: Teilen, Link kopieren)</label>
+  <input id="url" inputmode="url" autocomplete="off" placeholder="https://on.soundcloud.com/…">
+  <button id="add">Hinzufügen</button>
+</form>
+<p id="info" role="status"></p>
+
+<h2>Warteschlange</h2>
+<ol id="songs"></ol>
+
+<script>
+// Gäste-Seite für SoundTV. Der Raum steht hinter dem # in der Adresse aus dem QR-Code.
+const SERVER = "https://ntfy.sh";
+const room = location.hash.slice(1);
+const $ = (id) => document.getElementById(id);
+
+// Zufällige Kennung, damit jeder pro Song nur eine Stimme hat
+let guest = localStorage.getItem("guest");
+if (!guest) {
+  guest = Math.random().toString(36).slice(2, 12);
+  localStorage.setItem("guest", guest);
+}
+$("name").value = localStorage.getItem("name") || "";
+
+let songs = [];
+let gotState = false;
+
+// ---------- Verbindung (austauschbar) ----------
+async function send(message) {
+  const answer = await fetch(`${SERVER}/${room}-in`, { method: "POST", body: JSON.stringify({ guest, ...message }) });
+  if (answer.status === 429) throw new Error("Gerade sind zu viele Nachrichten unterwegs. Versuch es gleich noch einmal.");
+  if (!answer.ok) throw new Error("Das hat nicht geklappt. Versuch es noch einmal.");
+}
+function connect() {
+  // since=latest liefert sofort den letzten bekannten Stand
+  const source = new EventSource(`${SERVER}/${room}-out/sse?since=latest`);
+  source.onmessage = (event) => {
+    const data = JSON.parse(event.data);
+    if (data.event !== "message") return;
+    let message;
+    try { message = JSON.parse(data.message); } catch { return; }
+    if (message.type === "state") showState(message);
+    if (message.type === "end") { $("now").textContent = "Die Party ist beendet."; source.close(); }
+  };
+}
+
+// ---------- Anzeige ----------
+function showState(state) {
+  gotState = true;
+  songs = Array.isArray(state.songs) ? state.songs : [];
+  $("now").textContent = state.now ? "Läuft gerade: " + state.now : "Gerade läuft nichts.";
+  drawSongs();
+}
+function drawSongs() {
+  $("songs").replaceChildren(...songs.map((song) => {
+    const row = document.createElement("li");
+    const text = document.createElement("div");
+    text.textContent = song.title;
+    if (song.by) {
+      const by = document.createElement("small");
+      by.textContent = "von " + song.by;
+      text.append(by);
+    }
+    const mine = song.votes.includes(guest);
+    const button = document.createElement("button");
+    button.className = "vote";
+    button.textContent = "♥ " + song.votes.length;
+    button.setAttribute("aria-pressed", mine);
+    button.setAttribute("aria-label", `Für ${song.title} stimmen, ${song.votes.length} Stimmen`);
+    button.onclick = () => vote(song, !mine);
+    row.append(text, button);
+    return row;
+  }));
+  if (!songs.length) $("songs").textContent = "Noch leer. Füge den ersten Song hinzu.";
+}
+
+// ---------- Aktionen ----------
+async function vote(song, on) {
+  song.votes = song.votes.filter((id) => id !== guest).concat(on ? guest : []);
+  drawSongs();
+  try { await send({ type: "vote", song: song.id, on }); } catch (error) { $("info").textContent = error.message; }
+}
+// Holt den richtigen Titel. Klappt das nicht, nimmt der Fernseher einen Namen aus dem Link.
+async function findTitle(url) {
+  try {
+    const answer = await fetch("https://soundcloud.com/oembed?format=json&url=" + encodeURIComponent(url), { signal: AbortSignal.timeout(4000) });
+    return (await answer.json()).title || "";
+  } catch { return ""; }
+}
+$("form").onsubmit = async (event) => {
+  event.preventDefault();
+  const link = $("url").value.match(/https:\/\/([a-z]+\.)?soundcloud\.com\/[^\s"<>]+/i);
+  if (!link) { $("info").textContent = "Füge einen Link von SoundCloud ein."; return; }
+  const name = $("name").value.trim();
+  localStorage.setItem("name", name);
+  $("add").disabled = true;
+  $("info").textContent = "Wird geschickt …";
+  try {
+    await send({ type: "add", name, url: link[0], title: await findTitle(link[0]) });
+    $("url").value = "";
+    $("info").textContent = "Geschickt. Der Song erscheint gleich in der Liste, höchstens 3 pro Person.";
+  } catch (error) { $("info").textContent = error.message; }
+  $("add").disabled = false;
+};
+
+if (/^party-[a-z0-9]{10}$/.test(room)) {
+  connect();
+  send({ type: "hello" }).catch(() => {});
+  setTimeout(() => { if (!gotState) $("now").textContent = "Der Fernseher antwortet nicht. Läuft die Party noch?"; }, 15000);
+} else {
+  $("now").textContent = "Scanne den QR-Code auf dem Fernseher.";
+  $("form").hidden = true;
+}
+</script>
+</body>
+</html>
